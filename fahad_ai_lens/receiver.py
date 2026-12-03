@@ -452,6 +452,51 @@ def probe_gemini_lane():
             LOG.warning("Gemini review probe returned an invalid verdict model=%s", GEMINI_LENS_MODEL)
 
 
+def enqueue_fakeout_watch_5m(current, bars, rsi):
+    """Standalone watch on completed five-minute bars, before any AI filter."""
+    from datetime import timedelta
+    last = bars[-1]
+    matches = []
+    for key, event, direction in (("high", "SHORT_FAKEOUT_WATCH", 1),
+                                  ("low", "LONG_FAKEOUT_WATCH", -1)):
+        for i in range(len(bars) - 4, 13, -1):
+            level = bars[i][key]
+            # Pine pivot strength 2; a later equal extreme wins a tie.
+            if any(direction * (level - bars[j][key]) < 0 for j in (i-2, i-1)):
+                continue
+            if any(direction * (level - bars[j][key]) <= 0 for j in (i+1, i+2)):
+                continue
+            # The original five-minute sweep window allows one 5m candle.
+            pending = False
+            for bar in bars[i+3:-1]:
+                if direction * (bar[key] - level) > 0:
+                    pending = True
+                if direction * (bar["close"] - level) < 0:
+                    pending = False
+            now_rsi = rsi[len(bars)-1]
+            if (not pending and direction * (last[key] - level) > 0
+                    and direction * (last["close"] - level) < 0
+                    and direction * (now_rsi - rsi[i]) < 0):
+                matches.append((event, dict(level=level, extreme=last[key], close=last["close"],
+                                            rsi=now_rsi, reference_rsi=rsi[i])))
+            break
+    if len(matches) != 1:
+        return
+    event, context = matches[0]
+    ts = current.isoformat().replace("+00:00", "Z")
+    packet = dict(schema="ai-agent-lens/v1", symbol="CAPITALCOM:SPX500",
+                  timeframe="5", time=ts, event=event, fakeout=context)
+    if expired(packet) or WATCH_Q.full():
+        return
+    sid = signal_id(packet)
+    if LEDGER.insert(dict(signal_id=sid, symbol=packet["symbol"], timeframe="5", candle_time=ts,
+                          event_type=event, payload=packet, expires_at=(current + timedelta(minutes=5)).isoformat())):
+        try:
+            WATCH_Q.put_nowait(dict(packet=packet, signal_id=sid))
+        except queue.Full:
+            LEDGER.update(sid, status="failed", last_error="queue full")
+
+
 def gemini_five_minute(packet, current):
     from datetime import timedelta
     minute = timedelta(minutes=1)
@@ -519,6 +564,10 @@ def gemini_five_minute(packet, current):
         gain = (13*gain+max(d,0))/14
         loss = (13*loss+max(-d,0))/14
         rsi[i] = value()
+    try:
+        enqueue_fakeout_watch_5m(current, bars, rsi)
+    except LedgerError:
+        LOG.warning("Five-minute fakeout watch storage unavailable")
     candidates = []
     for key, side in (("high","PUT"),("low","CALL")):
         upper = key == "high"

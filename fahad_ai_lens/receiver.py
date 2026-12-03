@@ -408,7 +408,7 @@ def queue_gemini(candidate):
 
 def telegram_gemini(candidate, reason):
     pattern = "ارتداد مركز قاما" if candidate["pattern"] == "GAMMA_BOUNCE" else "اختراق كاذب مع ديفرجنس"
-    text = (f"FAHAD20 | Gemini | SPX500 1m\n{candidate['side']} | {pattern}\n"
+    text = (f"FAHAD20 | Gemini | SPX500 5m\n{candidate['side']} | {pattern}\n"
             f"المستوى {candidate['context']['level']:g} | إغلاق {candidate['entry']:g}\n"
             f"SL {candidate['stop']:g} | T1 {candidate['target']:g}\n"
             f"{reason}\n{candidate['time']} | تجريبي")
@@ -452,9 +452,97 @@ def probe_gemini_lane():
             LOG.warning("Gemini review probe returned an invalid verdict model=%s", GEMINI_LENS_MODEL)
 
 
+def gemini_five_minute(packet, current):
+    from datetime import timedelta
+    minute = timedelta(minutes=1)
+    rows = LEDGER.opening_range_bars(current - 300 * minute, current)
+    indexed = {stamp(row["closed_at"]): row for row in rows}
+
+    def aggregate(end, size):
+        group = [indexed.get(end - i * minute) for i in range(size-1, -1, -1)]
+        if any(row is None for row in group):
+            return None
+        return dict(closed_at=end.isoformat(), open=group[0]["open"],
+                    close=group[-1]["close"], high=max(b["high"] for b in group),
+                    low=min(b["low"] for b in group))
+
+    bars = []
+    for i in range(59, -1, -1):
+        bar = aggregate(current - i * 5 * minute, 5)
+        if bar is None:
+            bars.clear()
+        else:
+            bars.append(bar)
+    if len(bars) < 2:
+        return
+    last, prev = bars[-1], bars[-2]
+    end15 = current - (current.minute % 15) * minute
+    a, b = aggregate(end15 - 15 * minute, 15), aggregate(end15, 15)
+    if not a or not b:
+        return
+    trend = ("CALL" if b["high"] > a["high"] and b["low"] > a["low"] else
+             "PUT" if b["high"] < a["high"] and b["low"] < a["low"] else "RANGE")
+
+    def submit(candidate):
+        if candidate and (trend == "RANGE" or trend == candidate["side"]):
+            candidate["timeframe"] = "5"
+            candidate["context"]["trend_15m"] = trend
+            candidate["context"]["closed_15m"] = [a, b]
+            queue_gemini(candidate)
+
+    levels = packet.get("levels", [])
+    if isinstance(levels, list) and len(levels) <= 10:
+        valid = [x for x in levels if positive(x)]
+        close, opened = last["close"], last["open"]
+        if close > opened:
+            eligible = [x for x in valid if last["low"] <= x < min(close, prev["low"])]
+            side, extreme = "CALL", last["low"]
+        elif close < opened:
+            eligible = [x for x in valid if max(close, prev["high"]) < x <= last["high"]]
+            side, extreme = "PUT", last["high"]
+        else:
+            eligible = []
+        if eligible:
+            level = min(eligible, key=lambda x: abs(x-close))
+            submit(gemini_lens.setup(current, "GAMMA_BOUNCE", side, close, extreme,
+                    {"level": level, "candle": last, "previous": prev, "level_source": "manual"}))
+
+    if len(bars) < 20:
+        return
+    changes = [y["close"] - x["close"] for x,y in zip(bars,bars[1:])]
+    gain = sum(max(d,0) for d in changes[:14])/14
+    loss = sum(max(-d,0) for d in changes[:14])/14
+    def value():
+        return 100*gain/(gain+loss) if gain+loss else 50
+    rsi = {14: value()}
+    for i,d in enumerate(changes[14:],15):
+        gain = (13*gain+max(d,0))/14
+        loss = (13*loss+max(-d,0))/14
+        rsi[i] = value()
+    candidates = []
+    for key, side in (("high","PUT"),("low","CALL")):
+        upper = key == "high"
+        for i in range(len(bars)-4, 13, -1):
+            level = bars[i][key]
+            neighbors = [bars[j][key] for j in (i-2,i-1,i+1,i+2)]
+            if not (level > max(neighbors) if upper else level < min(neighbors)):
+                continue
+            extreme = last[key]
+            breached = extreme > level if upper else extreme < level
+            inside = last["close"] < level if upper else last["close"] > level
+            divergence = rsi[len(bars)-1] < rsi[i] if upper else rsi[len(bars)-1] > rsi[i]
+            if breached and inside and divergence:
+                candidates.append(gemini_lens.setup(current,"FAKEOUT",side,last["close"],extreme,
+                    {"level":level,"extreme":extreme,"close":last["close"],
+                     "rsi":rsi[len(bars)-1],"reference_rsi":rsi[i],"candle":last}))
+            break
+    if len(candidates) == 1:
+        submit(candidates[0])
+
+
 def gemini_candle_worker():
     while True:
-        bars = GEMINI_CANDLES.get()
+        bars, packet = GEMINI_CANDLES.get()
         try:
             LEDGER.record_gemini_candles(bars)
             latest = max(bar["closed_at"] for bar in bars)
@@ -468,6 +556,9 @@ def gemini_candle_worker():
                     ORB_CANDLES.put_nowait(max(bar["closed_at"] for bar in bars))
                 except queue.Full:
                     LOG.warning("Opening-range queue full")
+            current = stamp(latest)
+            if current.minute % 5 == 0 and (not NEW_YORK_SESSION_ONLY or within_new_york_session({"time": latest})):
+                gemini_five_minute(packet, current)
         except LedgerError:
             LOG.warning("Gemini candle storage failed; awaiting next candle backfill")
         finally:
@@ -619,11 +710,9 @@ class Handler(BaseHTTPRequestHandler):
             if batch is None or "SPX500" not in ALLOWED_TICKERS:
                 return self.reply(400, {"ok": False, "message": "invalid Gemini minute batch"})
             try:
-                GEMINI_CANDLES.put_nowait(list(batch[1].values()))
+                GEMINI_CANDLES.put_nowait((list(batch[1].values()), packet))
             except queue.Full:
                 return self.reply(503, {"ok": False, "message": "Gemini candle queue full"})
-            if not NEW_YORK_SESSION_ONLY or within_new_york_session(packet):
-                queue_gemini(gemini_lens.bounce(packet, batch))
             return self.reply(200, {"ok": True, "queued": True})
         if DURABLE_ENABLED:
             batch = candle_batch(packet, ALLOWED_TICKERS)
@@ -658,8 +747,6 @@ class Handler(BaseHTTPRequestHandler):
             except queue.Full:
                 LEDGER.update(sid, status="failed", last_error="queue full")
                 return self.reply(503, {"ok": False, "message": "queue full"})
-            if packet["event"] in FAKEOUT_EVENTS and gemini_ready():
-                queue_gemini(gemini_lens.fakeout(packet))
             return self.reply(200, {"ok": True, "queued": True})
         identity = (packet["symbol"], packet["timeframe"], packet["time"], packet["event"])
         with SEEN_LOCK:

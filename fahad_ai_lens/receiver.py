@@ -729,12 +729,21 @@ def smc_mark(packet, now):
         return None
     if not within_new_york_session({"time": closed.isoformat()}):
         return None
-    o, h, l, c = [packet[key] for key in ("open", "high", "low", "close")]
-    if not all(type(v) in (int, float) and 0 < v < 1000000 for v in (o, h, l, c)):
-        return None
+    prices = []
+    for key in ("open", "high", "low", "close"):
+        value = packet[key]
+        if isinstance(value, str) and len(value) <= 24 and value.isascii():
+            parts = value.split(".")
+            if not 1 <= len(parts) <= 2 or not all(p.isdigit() for p in parts):
+                return None
+            value = float(value)
+        if type(value) not in (int, float) or not 0 < value < 1000000:
+            return None
+        prices.append(value)
+    o, h, l, c = prices
     if not l <= min(o, c) <= max(o, c) <= h:
         return None
-    return dict(packet, bar_open=opened.isoformat(), bar_close=closed.isoformat())
+    return dict(packet, bar_open=opened.isoformat(), bar_close=closed.isoformat(), open=o, high=h, low=l, close=c)
 
 
 def smc_review(packet):
